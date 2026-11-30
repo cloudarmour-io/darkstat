@@ -17,7 +17,7 @@ require_line debian/darkstat-nw.default "PORTS_KEEP=30"
 require_line debian/darkstat-nw.default "HIGHEST_PORT=65535"
 require_line debian/darkstat-nw.default "HOST_RETENTION_HOURS=1"
 require_line debian/darkstat-nw.default "MEM_LIMIT_MB=256"
-require_line debian/darkstat-nw.default "#API_KEY="
+require_line debian/darkstat-nw.default "API_KEY="
 
 # Default bind must be loopback only, with no site-specific/private-LAN literal.
 require_line debian/darkstat-nw.default 'BINDADDR="127.0.0.1"'
