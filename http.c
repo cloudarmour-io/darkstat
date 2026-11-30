@@ -15,6 +15,7 @@
 #include "graph_db.h"
 #include "hosts_db.h"
 #include "http.h"
+#include "http_policy.h"
 #include "now.h"
 #include "opt.h"
 #include "queue.h"
@@ -54,6 +55,7 @@ static const char encoding_gzip[] = "gzip";
 static const char server[] = PACKAGE_NAME "/" PACKAGE_VERSION;
 static int idletime = 60;
 #define MAX_REQUEST_LENGTH 4000
+#define MAX_HTTP_CONNECTIONS 128
 
 struct http_listener {
     int sock;
@@ -69,6 +71,7 @@ struct connection {
     int socket;
     struct sockaddr_storage client;
     time_t last_active_mono;
+    time_t accepted_mono;
     enum {
         RECV_REQUEST,          /* receiving request */
         SEND_HEADER_AND_REPLY, /* try to send header+reply together */
@@ -100,6 +103,7 @@ struct connection {
 
 static LIST_HEAD(conn_list_head, connection) connlist =
     LIST_HEAD_INITIALIZER(conn_list_head);
+static unsigned int connection_count = 0;
 
 struct bindaddr_entry {
     STAILQ_ENTRY(bindaddr_entry) entries;
@@ -337,46 +341,16 @@ static int consttime_eq(const char *a, const char *b)
     return diff == 0;
 }
 
-static int sockaddr_is_private_bindaddr(const struct sockaddr *sa)
+static int sockaddr_is_loopback_bindaddr(const struct sockaddr *sa)
 {
     if (sa->sa_family == AF_INET) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
         uint32_t ip = ntohl(sin->sin_addr.s_addr);
-
-        if (ip == INADDR_ANY)
-            return 0;
-        if ((ip >> 24) == 127)
-            return 1;
-        if ((ip >> 24) == 10)
-            return 1;
-        if ((ip >> 16) == ((172 << 8) | 16) || (ip >> 16) == ((172 << 8) | 17) ||
-            (ip >> 16) == ((172 << 8) | 18) || (ip >> 16) == ((172 << 8) | 19) ||
-            (ip >> 16) == ((172 << 8) | 20) || (ip >> 16) == ((172 << 8) | 21) ||
-            (ip >> 16) == ((172 << 8) | 22) || (ip >> 16) == ((172 << 8) | 23) ||
-            (ip >> 16) == ((172 << 8) | 24) || (ip >> 16) == ((172 << 8) | 25) ||
-            (ip >> 16) == ((172 << 8) | 26) || (ip >> 16) == ((172 << 8) | 27) ||
-            (ip >> 16) == ((172 << 8) | 28) || (ip >> 16) == ((172 << 8) | 29) ||
-            (ip >> 16) == ((172 << 8) | 30) || (ip >> 16) == ((172 << 8) | 31))
-            return 1;
-        if ((ip >> 16) == ((192 << 8) | 168))
-            return 1;
-        if ((ip >> 16) == ((169 << 8) | 254))
-            return 1;
-        return 0;
+        return (ip >> 24) == 127;
     }
     if (sa->sa_family == AF_INET6) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
-        const uint8_t *addr = sin6->sin6_addr.s6_addr;
-
-        if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr))
-            return 0;
-        if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr))
-            return 1;
-        if ((addr[0] & 0xfe) == 0xfc)
-            return 1; /* fc00::/7 unique local */
-        if (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80)
-            return 1; /* fe80::/10 link-local */
-        return 0;
+        return IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr);
     }
     return 0;
 }
@@ -648,6 +622,7 @@ static struct connection *new_connection(void)
     conn->socket = -1;
     memset(&conn->client, 0, sizeof(conn->client));
     conn->last_active_mono = now_mono();
+    conn->accepted_mono = conn->last_active_mono;
     conn->request = NULL;
     conn->request_length = 0;
     conn->accept_gzip = 0;
@@ -703,6 +678,12 @@ static void accept_connection(const struct http_listener *listener)
         /* else */ err(1, "accept()");
     }
 
+    if (!http_connection_is_allowed(sock, connection_count,
+                                    MAX_HTTP_CONNECTIONS)) {
+        close(sock);
+        return;
+    }
+
     fd_set_nonblock(sock);
 
     /* allocate and initialise struct connection */
@@ -712,6 +693,7 @@ static void accept_connection(const struct http_listener *listener)
     conn->auth_required = listener->auth_required;
     memcpy(&conn->client, &addrin, sizeof(conn->client));
     LIST_INSERT_HEAD(&connlist, conn, entries);
+    connection_count++;
 
     getnameinfo((struct sockaddr *) &addrin, sin_size,
             ipaddr, sizeof(ipaddr), portstr, sizeof(portstr),
@@ -727,6 +709,8 @@ static void accept_connection(const struct http_listener *listener)
 static void free_connection(struct connection *conn)
 {
     dverbosef("free_connection(%d)", conn->socket);
+    assert(connection_count > 0);
+    connection_count--;
     if (conn->socket != -1)
         close(conn->socket);
     free(conn->request);
@@ -1059,19 +1043,19 @@ static void process_get(struct connection *conn)
         str_extract(buf, &(conn->reply_length), &(conn->reply));
         conn->mime_type = mime_type_html;
     }
-    else if (str_starts_with(safe_url, "/graphs.xml")) {
+    else if (http_path_equals(safe_url, "/graphs.xml")) {
         struct str *buf = xml_graphs();
         str_extract(buf, &(conn->reply_length), &(conn->reply));
         conn->mime_type = mime_type_xml;
         /* hack around Opera caching the XML */
         conn->header_extra = "Pragma: no-cache\r\n";
     }
-    else if (str_starts_with(safe_url, "/metrics")) {
+    else if (http_path_equals(safe_url, "/metrics")) {
         struct str *buf = text_metrics();
         str_extract(buf, &(conn->reply_length), &(conn->reply));
         conn->mime_type = mime_type_text_prometheus;
     }
-    else if (str_starts_with(safe_url, "/json")) {
+    else if (http_path_equals(safe_url, "/json")) {
         struct str *buf = text_json(conn->query);
         str_extract(buf, &(conn->reply_length), &(conn->reply));
         conn->mime_type = mime_type_text_json;
@@ -1405,6 +1389,13 @@ static void http_listen_one(struct addrinfo *ai,
         return;
     }
 
+    if (!http_fd_is_selectable(sockin)) {
+        warnx("http listener descriptor %d exceeds select() limit %d",
+              sockin, FD_SETSIZE);
+        close(sockin);
+        return;
+    }
+
     fd_set_nonblock(sockin);
 
     /* reuse address */
@@ -1446,7 +1437,7 @@ static void http_listen_one(struct addrinfo *ai,
     /* add to insocks */
     insocks = xrealloc(insocks, sizeof(*insocks) * (insock_num + 1));
     insocks[insock_num].sock = sockin;
-    insocks[insock_num].auth_required = !sockaddr_is_private_bindaddr(ai->ai_addr);
+    insocks[insock_num].auth_required = !sockaddr_is_loopback_bindaddr(ai->ai_addr);
     insock_num++;
 }
 
@@ -1515,10 +1506,14 @@ http_fd_set(fd_set *recv_set, fd_set *send_set, int *max_fd,
 
     LIST_FOREACH_SAFE(conn, &connlist, entries, next)
     {
-        int idlefor = now_mono() - conn->last_active_mono;
+        int64_t now = now_mono();
+        int idlefor = (int)(now - conn->last_active_mono);
+        int request_age = (int)(now - conn->accepted_mono);
 
         /* Time out dead connections. */
-        if (idlefor >= idletime) {
+        if (idlefor >= idletime ||
+            (conn->state == RECV_REQUEST &&
+             http_request_deadline_expired(now, conn->accepted_mono, idletime))) {
             char ipaddr[INET6_ADDRSTRLEN];
             /* FIXME: this is too late on FreeBSD, socket is invalid */
             int ret = getnameinfo((struct sockaddr *)&conn->client,
@@ -1536,6 +1531,8 @@ http_fd_set(fd_set *recv_set, fd_set *send_set, int *max_fd,
         /* Connections that need a timeout. */
         if (conn->state != DONE)
             minidle = MIN(minidle, (idletime - idlefor));
+        if (conn->state == RECV_REQUEST)
+            minidle = MIN(minidle, (idletime - request_age));
 
         switch (conn->state)
         {

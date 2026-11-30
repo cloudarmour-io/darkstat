@@ -117,11 +117,15 @@ sudo systemctl status darkstat-nw
 
 Edit `/etc/default/darkstat-nw` after install:
 
+This is an example override, not a copy of the package's shipped defaults.
+See [`docs/packaging.md`](../docs/packaging.md) for the full field list and
+the exact shipped values.
+
 ```sh
 START_DARKSTAT=true
 INTERFACES=eth0     # leave blank to auto-detect from default route
 PORT=1667
-BINDADDR=127.0.0.1     # loopback only; non-private binds require API_KEY
+BINDADDR=127.0.0.1     # loopback only; every other bind requires API_KEY
 BASE_PATH=/
 HOSTS_MAX=1000
 HOSTS_KEEP=500
@@ -151,9 +155,10 @@ These variables map to the existing darkstat options:
 
 Auth behavior:
 
-- If every bind address is loopback or private (10/8, 172.16/12, 192.168/16, 169.254/16, `::1`, fc00::/7, fe80::/10), no auth is required.
-- If darkstat binds to any other address (public, `0.0.0.0`, `::`), the web UI requires an API key; without `API_KEY` those listeners return 401.
+- Only loopback binds (`127.0.0.0/8` and `::1`) are exempt from authentication.
+- Every other bind, including private LAN, link-local, and wildcard addresses, requires an API key; without `API_KEY` those listeners return 401.
 - `API_KEY` must contain the MD5 hash of the password.
+- Darkstat validates `API_KEY` as exactly 32 hexadecimal characters at startup.
 - The browser/client/backend sends the plain password, darkstat hashes it with MD5,
   and compares the result to `API_KEY`.
 

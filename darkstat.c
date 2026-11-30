@@ -25,7 +25,9 @@
 #include "str.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
@@ -56,10 +58,16 @@ static unsigned long parsenum(const char *str,
                               unsigned long max /* 0 for no max */) {
    unsigned long n;
    char *end;
+   const char *digits = str;
+
+   while (isspace((unsigned char)*digits))
+      digits++;
+   if (*digits == '-' || *digits == '\0')
+      errx(1, "\"%s\" is not a valid number", str);
 
    errno = 0;
    n = strtoul(str, &end, 10);
-   if (*end != '\0')
+   if (end == str || *end != '\0')
       errx(1, "\"%s\" is not a valid number", str);
    if (errno == ERANGE)
       errx(1, "\"%s\" is out of range", str);
@@ -81,7 +89,7 @@ static void cb_capfile(const char *arg) { opt_capfile = arg; }
 
 int opt_want_snaplen = -1;
 static void cb_snaplen(const char *arg)
-{ opt_want_snaplen = (int)parsenum(arg, 0); }
+{ opt_want_snaplen = (int)parsenum(arg, INT_MAX); }
 
 int opt_want_pppoe = 0;
 static void cb_pppoe(const char *arg _unused_) { opt_want_pppoe = 1; }
@@ -109,7 +117,7 @@ static void cb_no_lastseen(const char *arg _unused_) { opt_want_lastseen = 0; }
 
 static unsigned short opt_bindport = 667;
 static void cb_port(const char *arg)
-{ opt_bindport = (unsigned short)parsenum(arg, 65536); }
+{ opt_bindport = (unsigned short)parsenum(arg, 65535); }
 
 static void cb_bindaddr(const char *arg) { http_add_bindaddr(arg); }
 
@@ -147,11 +155,11 @@ static void cb_pidfile(const char *arg) { pid_fn = arg; }
 
 unsigned int opt_hosts_max = 1000;
 static void cb_hosts_max(const char *arg)
-{ opt_hosts_max = parsenum(arg, 0); }
+{ opt_hosts_max = parsenum(arg, UINT_MAX); }
 
 unsigned int opt_hosts_keep = 500;
 static void cb_hosts_keep(const char *arg)
-{ opt_hosts_keep = parsenum(arg, 0); }
+{ opt_hosts_keep = parsenum(arg, UINT_MAX); }
 
 unsigned int opt_ports_max = 60;
 static void cb_ports_max(const char *arg)
@@ -171,11 +179,21 @@ static void cb_highest_port(const char *arg)
 
 unsigned int opt_mem_limit_mb = 0;
 static void cb_mem_limit_mb(const char *arg)
-{ opt_mem_limit_mb = parsenum(arg, 0); }
+{ opt_mem_limit_mb = parsenum(arg, UINT_MAX); }
 
 char *opt_api_key_md5 = NULL;
 static void cb_api_key_md5(const char *arg)
 {
+   size_t i;
+
+   if (strlen(arg) != 32)
+      errx(1, "API key must be exactly 32 hexadecimal characters (MD5)");
+   for (i = 0; i < 32; i++) {
+      if (!((arg[i] >= '0' && arg[i] <= '9') ||
+            (arg[i] >= 'a' && arg[i] <= 'f') ||
+            (arg[i] >= 'A' && arg[i] <= 'F')))
+         errx(1, "API key must be exactly 32 hexadecimal characters (MD5)");
+   }
    free(opt_api_key_md5);
    opt_api_key_md5 = strdup(arg);
    if (opt_api_key_md5 == NULL)
@@ -184,7 +202,7 @@ static void cb_api_key_md5(const char *arg)
 
 int opt_wait_secs = -1;
 static void cb_wait_secs(const char *arg)
-{ opt_wait_secs = (int)parsenum(arg, 0); }
+{ opt_wait_secs = (int)parsenum(arg, INT_MAX); }
 
 int opt_want_hexdump = 0;
 static void cb_hexdump(const char *arg _unused_)
@@ -325,6 +343,9 @@ static void parse_cmdline(const int argc, char * const *argv) {
      usage();
      exit(EXIT_SUCCESS);
    }
+
+   if (opt_api_key_md5 != NULL && opt_api_key_md5[0] == '\0')
+      errx(1, "API key must be exactly 32 hexadecimal characters (MD5)");
 
    /* start syslogging as early as possible */
    if (opt_want_syslog)

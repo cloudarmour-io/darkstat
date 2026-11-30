@@ -1,52 +1,64 @@
 # Darkstat Architecture
 
-Darkstat is a network traffic monitor with an embedded HTTP server.
-It captures packets, decodes them, and stores summaries in in-memory tables
-that drive the web UI and exported statistics.
+Darkstat captures packets, decodes them, updates in-memory statistics, and
+serves a web interface and machine-readable output from an embedded HTTP
+server. Live capture requires packet-capture privileges; the packaged service
+starts as root so it can open capture sockets, then drops privileges to the
+`darkstat-nw` account.
 
-## Runtime Flow
+## Runtime flow
 
-1. `darkstat` starts and parses command-line options.
-2. It initializes capture, DNS, caches, graph data, and host tables.
-3. It opens the HTTP listener on the configured bind address and port.
-4. It enters the main loop and alternates between:
-   - polling capture input
-   - handling HTTP requests
-   - updating timers and retention logic
-5. The web UI reads the in-memory tables to render pages.
+1. Parse and validate command-line options.
+2. Start optional DNS resolution and initialize packet capture.
+3. Open the HTTP listeners, then drop privileges.
+4. Initialize graphs and host tables and enter the event loop.
+5. The event loop polls capture, HTTP, and DNS work; it also runs periodic
+   host cleanup and handles export/reset signals.
 
-## Data Flow
+The capture input can be a live interface (`-i`) or a pcap file (`-r`). These
+options are mutually exclusive. Reading a pcap is a finite offline operation;
+it does not start the HTTP service.
 
-Traffic is processed in stages:
+## Data path and endpoints
 
-- capture layer reads packets from a live interface or a pcap file
-- decode layer extracts protocol and address information
-- accounting layer updates totals
-- host database layer tracks hosts, ports, protocols, and last-seen time
-- HTTP layer renders HTML, JSON, metrics, and graphs from those tables
+Packets flow through capture, decoding, and accounting code. Accounting updates
+traffic totals, graphs, and (unless disabled) host, protocol, and port tables.
+The HTTP layer renders the UI and exposes `/json`, `/metrics`, and
+`/graphs.xml`, along with static assets. Requests to the root page and those
+endpoints use the same listener authentication policy; see [auth.md](auth.md).
 
-## Memory Model
+The HTTP server uses a single event loop. It accepts at most 128 concurrent
+connections, limits a request to 4,000 bytes, and times out inactive or
+unfinished requests. These are implementation guardrails, not configuration
+options.
 
-Darkstat keeps working state in RAM. The important tables are:
+## In-memory data and retention
 
-- hosts
-- per-host ports
-- per-host protocols
-- graph/statistic history
-- DNS and name caches
+The host table contains host counters, DNS names, and child tables for ports
+and IP protocols. Graph history and DNS/name caches also consume memory.
 
-The host database now supports:
+- `HOSTS_MAX` triggers count-based host trimming; `HOSTS_KEEP` is the target
+  number retained after trimming. If `HOSTS_KEEP` is not below a nonzero
+  `HOSTS_MAX`, startup reduces it to half the maximum.
+- `HOST_RETENTION_HOURS` removes hosts whose last packet was observed before
+  the retention cutoff. Cleanup runs periodically, not for every packet.
+- `MEM_LIMIT_MB` enables approximate host-table memory reduction. The daemon
+  first frees per-host detail tables and then evicts older hosts if needed.
+  This is not a hard cap on total process memory: graph history, DNS, allocator
+  overhead, and other process memory are outside the estimate. `0` disables
+  this limit.
+- `PORTS_MAX` and `PORTS_KEEP` trim each host's port tables; `HIGHEST_PORT`
+  controls which port numbers are recorded.
 
-- count-based trimming using `HOSTS_MAX` and `HOSTS_KEEP`
-- stale-host cleanup using `HOST_RETENTION_HOURS`
-- approximate memory pressure trimming using `MEM_LIMIT_MB`
+Host age is based on the time packets are observed, rather than packet
+timestamps from an offline capture. A zero `HOST_RETENTION_HOURS` therefore
+causes observed hosts to be eligible for cleanup immediately when cleanup
+runs.
 
-## Retention Rules
+## Database files
 
-- `HOSTS_MAX` is the point where host trimming starts.
-- `HOSTS_KEEP` is the target size after host trimming.
-- `HOST_RETENTION_HOURS` removes hosts that have not been seen for that long.
-- `MEM_LIMIT_MB` is an approximate memory cap for the host database.
-
-The retention logic prefers older hosts first using `last_seen`.
-
+`--export` writes the current host and graph state to a database file;
+`--import` loads a previously exported database. Exports are written to a
+temporary file and renamed into place only after a successful write, so a
+failed export does not replace the prior file. The package does not configure
+automatic database import/export by default.

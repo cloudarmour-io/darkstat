@@ -206,7 +206,6 @@ void acct_for(const struct pktsummary * const sm,
    if (opt_hosts_max == 0) return; /* skip per-host accounting */
 
    /* Hosts. */
-   hosts_db_reduce();
    if (!opt_want_local_only || dir_out) {
       hs = host_get(&(sm->src));
       hs->out   += sm->len;
@@ -228,10 +227,7 @@ void acct_for(const struct pktsummary * const sm,
       hd->u.host.last_src_port = sm->src_port;
       hd->u.host.last_dst_port = sm->dst_port;
       hd->u.host.last_tuple_valid = 1;
-      /*
-       * Don't update recipient's last seen time, we don't know that
-       * they received successfully.
-       */
+      hd->u.host.last_seen_mono = now_mono();
    }
 
    /* Protocols. */

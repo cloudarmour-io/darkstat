@@ -79,3 +79,30 @@ PY
 ./darkstat -r "$pcap" --verbose >"$log" 2>&1
 
 grep -Fq 'Total packets: 8, bytes:' "$log"
+
+# A failed export must leave the previous database intact.
+old_db="$tmpdir/old.db"
+printf 'previous-valid-export\n' >"$old_db"
+python3 - "$pcap" "$old_db" <<'PY'
+import resource
+import subprocess
+import sys
+
+pcap, old_db = sys.argv[1:]
+def limit_file_size():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+result = subprocess.run(
+    ["./darkstat", "-r", pcap, "--export", old_db],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    preexec_fn=limit_file_size,
+)
+if result.returncode == 0:
+    raise SystemExit("expected the size-limited database export to fail")
+PY
+if [ "$(cat "$old_db")" != "previous-valid-export" ]; then
+  echo "failed database export replaced the previous file" >&2
+  exit 1
+fi
