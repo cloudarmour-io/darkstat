@@ -12,8 +12,12 @@
 #include <sys/types.h>
 #include <netinet/in.h> /* for ntohs() and friends */
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "err.h"
@@ -200,17 +204,25 @@ read64(const int fd, uint64_t *dest)
 int
 writen(const int fd, const void *dest, const size_t len)
 {
-   ssize_t numwr;
+   const unsigned char *p = dest;
+   size_t written = 0;
 
-   numwr = write(fd, dest, len);
-   if (numwr == (ssize_t)len) return 1;
-
-   if (numwr == -1)
-      warn("couldn't write %d bytes", (int)len);
-   else
-      warnx("tried to write %d bytes but wrote %d",
-         (int)len, (int)numwr);
-   return 0;
+   while (written < len) {
+      ssize_t numwr = write(fd, p + written, len - written);
+      if (numwr > 0) {
+         written += (size_t)numwr;
+         continue;
+      }
+      if (numwr == -1 && errno == EINTR)
+         continue;
+      if (numwr == -1)
+         warn("couldn't write %d bytes", (int)len);
+      else
+         warnx("write returned zero after %d of %d bytes",
+            (int)written, (int)len);
+      return 0;
+   }
+   return 1;
 }
 
 int
@@ -341,21 +353,46 @@ db_export_to_fd(const int fd)
 void
 db_export(const char *filename)
 {
-   int fd = open(filename, O_WRONLY | O_CREAT | O_NOFOLLOW | O_TRUNC, 0600);
+   char *tmpname;
+   int fd, ok;
+
+   if (asprintf(&tmpname, "%s.tmp.XXXXXX", filename) == -1) {
+      warn("can't allocate temporary export path for \"%s\"", filename);
+      return;
+   }
+   fd = mkstemp(tmpname);
    if (fd == -1) {
       warn("can't export to \"%s\"", filename);
+      free(tmpname);
+      return;
+   }
+   if (fchmod(fd, 0600) == -1) {
+      warn("can't set export permissions for \"%s\"", filename);
+      close(fd);
+      unlink(tmpname);
+      free(tmpname);
       return;
    }
    verbosef("exporting db to file \"%s\"", filename);
-   if (!db_export_to_fd(fd))
+   ok = db_export_to_fd(fd);
+   if (ok && fsync(fd) == -1) {
+      warn("can't sync export \"%s\"", filename);
+      ok = 0;
+   }
+   if (close(fd) == -1) {
+      warn("can't close export \"%s\"", filename);
+      ok = 0;
+   }
+   if (!ok) {
       warnx("export failed");
-   else
+      unlink(tmpname);
+   } else if (rename(tmpname, filename) == -1) {
+      warn("can't replace export \"%s\"", filename);
+      unlink(tmpname);
+   } else {
       verbosef("export successful");
-
-   /* FIXME: should write to another filename and use the rename() syscall to
-    * atomically update the output file on success
-    */
-   close(fd);
+   }
+   free(tmpname);
 }
 
 /* vim:set ts=3 sw=3 tw=78 et: */
