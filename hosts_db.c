@@ -781,12 +781,21 @@ host_search(const char *ipstr)
 /* ---------------------------------------------------------------------------
  * Reduce a hashtable to the top <keep> entries.
  */
+static int
+cmp_bucket_address(const void *a, const void *b)
+{
+   const uintptr_t x = (uintptr_t)*(const struct bucket * const *)a;
+   const uintptr_t y = (uintptr_t)*(const struct bucket * const *)b;
+   return (x > y) - (x < y);
+}
+
 static void
 hashtable_reduce(struct hashtable *ht)
 {
-   uint32_t i, pos, rmd;
+   uint32_t i, pos;
    const struct bucket **table;
-   uint64_t cutoff;
+   const struct bucket **keep;
+   size_t keep_count = ht->count_keep;
 
    assert(ht->count_keep < ht->count);
 
@@ -800,24 +809,33 @@ hashtable_reduce(struct hashtable *ht)
       }
    }
    assert(pos == ht->count);
-   qsort_buckets(table, ht->count, 0, ht->count_keep, TOTAL);
-   cutoff = table[ht->count_keep]->total;
+   qsort_buckets(table, ht->count, 0, ht->count - 1, TOTAL);
+   keep = xcalloc(MAX(keep_count, 1), sizeof(*keep));
+   if (keep_count > 0)
+      memcpy(keep, table, keep_count * sizeof(*keep));
    free(table);
+   qsort(keep, keep_count, sizeof(*keep), cmp_bucket_address);
 
-   /* Remove the lowest-traffic entries to get back under the keep threshold. */
-   rmd = 0;
+   /* Keep exactly the selected top entries, even when traffic totals tie. */
    for (i=0; i<ht->size; i++) {
       struct bucket *last = NULL, *next, *b = ht->table[i];
       while (b != NULL) {
+         size_t low = 0, high = keep_count;
          next = b->next;
-         if (b->total <= cutoff) {
+         while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            if ((uintptr_t)keep[mid] < (uintptr_t)b)
+               low = mid + 1;
+            else
+               high = mid;
+         }
+         if (low == keep_count || keep[low] != b) {
             ht->free_func(b);
             free(b);
             if (last == NULL)
                ht->table[i] = next;
             else
                last->next = next;
-            rmd++;
             ht->count--;
          } else {
             last = b;
@@ -825,18 +843,13 @@ hashtable_reduce(struct hashtable *ht)
          b = next;
       }
    }
+   free(keep);
    hashtable_rehash(ht, ht->bits); /* is this needed? */
 }
 
-/*
- * A bucket together with the address of the pointer that references it
- * from its hash chain (either a `ht->table[slot]` slot or a previous
- * bucket's `next` field). Building this alongside the sort lets removal
- * unlink a chosen bucket directly, in O(1), without re-scanning its chain.
- */
+/* A host bucket used to select the oldest entries for eviction. */
 struct bucket_ref {
    struct bucket *b;
-   struct bucket **link;
 };
 
 static int
@@ -854,11 +867,17 @@ cmp_bucket_ref_last_seen_oldest_first_qsort(const void *a, const void *b)
    return 0;
 }
 
+static int
+cmp_bucket_address_qsort(const void *a, const void *b)
+{
+   const uintptr_t x = (uintptr_t)*(struct bucket * const *)a;
+   const uintptr_t y = (uintptr_t)*(struct bucket * const *)b;
+   return (x > y) - (x < y);
+}
+
 /*
- * Builds a sorted-oldest-first snapshot of every host bucket in ht, along
- * with each bucket's chain-link address so callers can unlink any subset
- * of the result directly. The returned array has ht->count entries; the
- * caller owns it and must free() it.
+ * Builds a sorted-oldest-first snapshot of every host bucket in ht. The
+ * returned array has ht->count entries; the caller owns it and must free().
  */
 static struct bucket_ref *
 hashtable_snapshot_hosts_oldest_first(struct hashtable *ht)
@@ -868,13 +887,10 @@ hashtable_snapshot_hosts_oldest_first(struct hashtable *ht)
 
    refs = xcalloc(ht->count, sizeof(*refs));
    for (pos = 0, i = 0; i < ht->size; i++) {
-      struct bucket **link = &ht->table[i];
-      struct bucket *b = *link;
+      struct bucket *b = ht->table[i];
       while (b != NULL) {
          refs[pos].b = b;
-         refs[pos].link = link;
          pos++;
-         link = &b->next;
          b = b->next;
       }
    }
@@ -885,30 +901,54 @@ hashtable_snapshot_hosts_oldest_first(struct hashtable *ht)
 
 /*
  * Removes the oldest `remove_count` hosts from ht, using a snapshot
- * previously built by hashtable_snapshot_hosts_oldest_first(ht). Because
- * the snapshot is sorted oldest-first and carries each bucket's chain
- * link, each removal is an O(1) unlink -- no re-scanning of ht is needed.
+ * previously built by hashtable_snapshot_hosts_oldest_first(ht). Selected
+ * addresses are sorted separately, then each chain is walked once. This
+ * avoids retaining chain-link pointers that become invalid when an earlier
+ * selected bucket is freed.
  */
 static void
 hashtable_remove_oldest(struct hashtable *ht, struct bucket_ref *sorted_refs,
                          uint32_t remove_count)
 {
    uint32_t i, rmd = 0;
+   struct bucket **selected;
 
    if (remove_count == 0 || ht->count == 0)
       return;
    if (remove_count > ht->count)
       remove_count = ht->count;
 
-   for (i = 0; i < remove_count; i++) {
-      struct bucket *b = sorted_refs[i].b;
+   selected = xcalloc(remove_count, sizeof(*selected));
+   for (i = 0; i < remove_count; i++)
+      selected[i] = sorted_refs[i].b;
+   qsort(selected, remove_count, sizeof(*selected), cmp_bucket_address_qsort);
 
-      *sorted_refs[i].link = b->next;
-      ht->free_func(b);
-      free(b);
-      ht->count--;
-      rmd++;
+   for (i = 0; i < ht->size; i++) {
+      struct bucket **link = &ht->table[i];
+      while (*link != NULL) {
+         struct bucket *b = *link;
+         size_t low = 0, high = remove_count;
+         uintptr_t address = (uintptr_t)b;
+
+         while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            if ((uintptr_t)selected[mid] < address)
+               low = mid + 1;
+            else
+               high = mid;
+         }
+         if (low < remove_count && selected[low] == b) {
+            *link = b->next;
+            ht->free_func(b);
+            free(b);
+            ht->count--;
+            rmd++;
+         } else {
+            link = &b->next;
+         }
+      }
    }
+   free(selected);
 
    hashtable_rehash(ht, ht->bits);
    verbosef("memory cap: removed %u oldest hosts", rmd);
@@ -1009,6 +1049,16 @@ hashtable_reap_stale(struct hashtable *ht)
 /* Reduce hosts_db if needed. */
 void hosts_db_reduce(void)
 {
+   static int checked = 0;
+   static int64_t last_check = 0;
+   const int64_t now = (int64_t)now_mono();
+
+   if (hosts_db->count_max == 0)
+      return;
+   if (checked && now - last_check < 1)
+      return;
+   checked = 1;
+   last_check = now;
    hashtable_reap_stale(hosts_db);
    if (hosts_db->count >= hosts_db->count_max)
       hashtable_reduce(hosts_db);

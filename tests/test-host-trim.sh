@@ -57,7 +57,7 @@ with open(path, "wb") as f:
     for i in range(20):
         src = ipv4(10, 1, 0, i + 1)
         dst = ipv4(172, 16, 0, i + 1)
-        payload = b"host-" + str(i).encode("ascii")
+        payload = b"same-sized-payload"
         pkt = udp_packet(src, dst, 10000 + i, 53, payload, i + 1)
         eth = mac(0x001122330000 + i) + mac(0xaabbccdd0000 + i) + struct.pack("!H", 0x0800)
         frame = eth + pkt
@@ -78,6 +78,30 @@ with open(path, 'rb') as f:
     data = f.read()
 
 count = struct.unpack('!I', data[8:12])[0]
-if count > 4:
-    raise SystemExit(f"expected trimmed host count <= 4, got {count}")
+if count != 2:
+    raise SystemExit(f"expected exactly 2 retained hosts when totals tie, got {count}")
+PY
+
+# A zero host limit is documented/implemented as disabling per-host accounting.
+./darkstat -r "$pcap" --verbose --hosts-max 0 --test-reduce --export "$tmpdir/no-hosts.db" >"$log" 2>&1
+python3 - "$tmpdir/no-hosts.db" <<'PY'
+import struct
+import sys
+with open(sys.argv[1], 'rb') as f:
+    data = f.read()
+count = struct.unpack('!I', data[8:12])[0]
+if count != 0:
+    raise SystemExit(f"expected zero hosts with --hosts-max 0, got {count}")
+PY
+
+# Both source and destination-only observations must be eligible for expiry.
+./darkstat -r "$pcap" --verbose --host-retention-hours 0 --test-reduce --export "$tmpdir/expired.db" >"$log" 2>&1
+python3 - "$tmpdir/expired.db" <<'PY'
+import struct
+import sys
+with open(sys.argv[1], 'rb') as f:
+    data = f.read()
+count = struct.unpack('!I', data[8:12])[0]
+if count != 0:
+    raise SystemExit(f"expected all observed hosts to expire at 0 hours, got {count}")
 PY
