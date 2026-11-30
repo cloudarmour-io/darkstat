@@ -862,8 +862,9 @@ cmp_bucket_ref_last_seen_oldest_first_qsort(const void *a, const void *b)
 
    if (xa == 0 && ya != 0) return 1;
    if (xa != 0 && ya == 0) return -1;
-   if (xa < ya) return 1;
-   if (xa > ya) return -1;
+   /* Oldest first: smaller last_seen_mono sorts earlier. */
+   if (xa < ya) return -1;
+   if (xa > ya) return 1;
    return 0;
 }
 
