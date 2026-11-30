@@ -1,65 +1,52 @@
-# API Key and Bind-Aware Authentication
+# HTTP Authentication
 
-Darkstat now supports bind-aware authentication.
+Darkstat decides whether to require authentication separately for each HTTP
+listener, based on the address it binds to.
 
-## Behavior
+## Which listeners require a password
 
-- A listener on a **private** address needs no authentication: loopback (`127.0.0.0/8`, `::1`), RFC 1918 (`10.0.0.0/8`,
-  `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`, `fe80::/10`) and IPv6 unique-local (`fc00::/7`).
-  This is `sockaddr_is_private_bindaddr` in `http.c`; an earlier version of this page wrongly said "only loopback".
-- A listener on any other address, including the wildcards `0.0.0.0` and `::`, requires the API key.
-- With such a listener and no `API_KEY` configured, darkstat still starts, warns, and answers every request on that
-  listener with `401 Unauthorized`.
-- Because private LAN addresses are exempt, binding to a LAN address exposes the traffic data to everyone on that LAN
-  without a password. The packaged default therefore binds `127.0.0.1` only; add a LAN address deliberately.
+- IPv4 loopback addresses in `127.0.0.0/8` and IPv6 loopback `::1` do not
+  require authentication.
+- Every other address requires authentication, including private LAN,
+  link-local, wildcard (`0.0.0.0` or `::`), and public addresses.
+- If any listener requires authentication and no API key is configured, darkstat
+  warns at startup. It still starts, but requests to protected listeners
+  receive `401 Unauthorized`.
 
-## How It Works
+Authentication is checked before route handling, so it covers the UI, host
+pages, static assets, `/json`, `/metrics`, and `/graphs.xml` alike. The service
+does not create a server-side login session or define a credential lifetime:
+each request must include valid HTTP Basic credentials. Whether a browser asks
+again depends on its own credential caching behavior.
 
-The auth flow is:
+## Configure the API key
 
-1. The user types the plain API password.
-2. Darkstat computes the MD5 hash of that password.
-3. Darkstat compares the hash to the configured `API_KEY`.
-4. If they match, the request is allowed.
-5. If they do not match, darkstat returns `401 Unauthorized`.
+The `API_KEY` setting and `--api-key-md5` option take the MD5 digest of the
+password. Clients send the password through HTTP Basic authentication; the
+username is ignored. The configured digest must contain exactly 32 hexadecimal
+characters. Invalid values cause startup to fail.
 
-The important distinction is:
-
-- `API_KEY` in the config is stored as an MD5 hash
-- browsers and backend clients should send the plain password
-- darkstat hashes the entered password and compares the hashes
-
-## Config Value
-
-`API_KEY` lives in `debian/darkstat-nw.default` and is passed to the daemon as
-`--api-key-md5`.
-
-The value should be the MD5 hash of the password, not the plaintext password.
-
-To generate it:
+Generate the digest without a trailing newline in the password:
 
 ```sh
-printf '%s' '1234' | md5sum
+printf '%s' 'your-password' | md5sum
 ```
 
-Example output:
+For example, the password `1234` produces:
 
 ```text
 81dc9bdb52d04dc20036dbd8313ed055  -
 ```
 
-Example:
+Use the first 32 characters as `API_KEY`. Do not put the plaintext password in
+the config file. The package's default bind is loopback-only and its default
+`API_KEY` is blank; if you add any non-loopback bind, configure a valid digest.
 
-```sh
-API_KEY=81dc9bdb52d04dc20036dbd8313ed055
-```
+## Transport security
 
-That example corresponds to the password `1234`.
-
-## Notes
-
-- The browser uses HTTP Basic auth style prompting, so it shows both username
-  and password fields.
-- The username field is ignored by darkstat; only the password is checked.
-- The hash is stored in config, but the password is still the user-facing secret.
-- This is intentionally simple and fits the existing embedded HTTP server.
+The embedded web server serves plain HTTP; Basic authentication encodes the
+password but does not encrypt it. Use the UI only on a trusted network, or put
+it behind a TLS-terminating reverse proxy and restrict direct access to
+darkstat. The MD5 digest is a compatibility mechanism, not a modern password
+storage format, so choose a strong password and protect access to the config
+file.

@@ -1,31 +1,36 @@
-# Branch Changes
+# Changes in This Branch
 
-This branch adds configuration, retention, packaging, testing, and auth-related
-changes.
+This page summarizes the branch-specific behavior and packaging work. For
+runtime design see [architecture.md](architecture.md); for service setup and
+configuration see [packaging.md](packaging.md).
 
-## Retention and Memory
+## Runtime and HTTP
 
-- added host retention by age
-- added approximate memory-based host eviction
-- kept the existing count-based trimming behavior
+- Added host inactivity retention and approximate host-table memory reduction,
+  alongside existing count-based host and port trimming.
+- Throttled host-table maintenance instead of performing full cleanup for each
+  packet; host age is updated for both packet endpoints.
+- Added per-listener authentication: loopback is exempt and all other bind
+  addresses require a configured MD5 password digest.
+- Added strict API hash validation, HTTP connection/request guardrails, and
+  exact matching for `/json`, `/metrics`, and `/graphs.xml` routes.
+- Made database exports write to a temporary file and replace the prior export
+  only after a successful write.
+- Tightened numeric option validation and corrected the accepted port range.
 
 ## Packaging
 
-- updated the Debian wrapper
-- updated the default config
-- updated packaging documentation
-- added tests for config passthrough
+- Added the `darkstat-nw` wrapper, environment-file defaults, and systemd unit
+  for the nfpm package.
+- Added package lifecycle handling for initial install, upgrades, removal, and
+  purge. The unit restarts only after failures; upgrades use `try-restart`.
+- Documented the shipped settings, API authentication, service startup, and
+  interface auto-detection in [packaging.md](packaging.md).
 
-## Testing
+## Tests
 
-- added shell tests under `tests/`
-- added coverage for defaults, wrapper wiring, and help output
-- added a traffic replay test using a generated pcap
-
-## Authentication
-
-- added bind-aware auth behavior
-- loopback-only binds skip auth
-- non-loopback binds require auth
-- added `API_KEY` config support using an MD5 hash
-
+`make check` runs the C unit tests and shell integration tests. Coverage includes
+default configuration, wrapper argument mapping, numeric/API-key validation,
+traffic replay, host trimming and memory eviction, HTTP policy helpers, and
+package lifecycle behavior. The memory eviction regression verifies that the
+export's host count matches the actual host records after a pressured trim.
