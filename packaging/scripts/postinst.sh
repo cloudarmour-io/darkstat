@@ -17,9 +17,16 @@ fi
 
 install -d -o darkstat-nw -g darkstat-nw -m 0750 /var/lib/darkstat-nw
 
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+if command -v systemctl >/dev/null 2>&1 &&
+   [ -d "${SYSTEMD_RUNTIME_DIR:-/run/systemd/system}" ]; then
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable darkstat-nw >/dev/null 2>&1 || true
+  case "${1:-}" in
+    2) systemctl try-restart darkstat-nw >/dev/null 2>&1 || true ;;
+    *) if [ -n "${2:-}" ]; then
+         systemctl try-restart darkstat-nw >/dev/null 2>&1 || true
+       fi ;;
+  esac
 fi
 
 # Detect a suggested interface for the hint message
